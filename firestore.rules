@@ -1,0 +1,265 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // Note: Do NOT reference existing() or diff() inside validation helpers.
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'themePreference',
+          'soundAlertsEnabled',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'themePreference',
+          'soundAlertsEnabled',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.themePreference is string
+        && data.themePreference in ['light', 'dark']
+        && data.soundAlertsEnabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTask(data, userId, taskId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'title',
+          'description',
+          'priority',
+          'status',
+          'category',
+          'isImportant',
+          'dueDate',
+          'reminderAt',
+          'reminderDismissed',
+          'completedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'title',
+          'description',
+          'priority',
+          'status',
+          'category',
+          'isImportant',
+          'dueDate',
+          'reminderAt',
+          'reminderDismissed',
+          'completedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id is string
+        && isValidId(data.id)
+        && data.id == taskId
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.description is string
+        && data.description.size() <= 1000
+        && data.priority is string
+        && data.priority in ['high', 'medium', 'low']
+        && data.status is string
+        && data.status in ['pending', 'completed', 'archived']
+        && data.category is string
+        && data.category in ['work', 'personal', 'health', 'finance', 'errands']
+        && data.isImportant is bool
+        && data.dueDate is string
+        && data.dueDate.size() <= 10
+        && (data.dueDate == '' || data.dueDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'))
+        && (data.reminderAt == null || data.reminderAt is timestamp)
+        && data.reminderDismissed is bool
+        && (
+          (data.status == 'pending' && data.completedAt == null) ||
+          (data.status in ['completed', 'archived'] && data.completedAt is timestamp)
+        )
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId} - Private Owner Profile & Preferences
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow list: if false;
+
+      allow get: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && existing().uid == request.auth.uid;
+
+      allow create: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'themePreference',
+          'soundAlertsEnabled',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified()
+        && isOwner(userId)
+        && isValidId(userId)
+        && existing().uid == request.auth.uid;
+
+      // -----------------------------------------------------------------------
+      // /users/{userId}/tasks/{taskId} - Owner Tasks & Reminders
+      // -----------------------------------------------------------------------
+      match /tasks/{taskId} {
+        // Pillar 8: Query Enforcer (no get()/exists() in allow list)
+        allow list: if isVerified()
+          && isOwner(userId)
+          && resource.data.userId == request.auth.uid;
+
+        allow get: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && existing().userId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow create: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidTask(incoming(), userId, taskId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        // Action-based updates with Terminal State Locking (status == 'archived')
+        allow update: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidTask(incoming(), userId, taskId)
+          && existing().userId == request.auth.uid
+          && existing().status != 'archived'
+          && incoming().id == existing().id
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            // Action 1: Edit task details in editor modal
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'title',
+                'description',
+                'priority',
+                'status',
+                'completedAt',
+                'category',
+                'isImportant',
+                'dueDate',
+                'reminderAt',
+                'reminderDismissed',
+                'updatedAt'
+              ])
+            ) ||
+            // Action 2: Toggle completion or archive task
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status',
+                'completedAt',
+                'reminderDismissed',
+                'updatedAt'
+              ])
+            ) ||
+            // Action 3: Toggle importance flag
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'isImportant',
+                'updatedAt'
+              ])
+            ) ||
+            // Action 4: Snooze or dismiss reminder
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'reminderAt',
+                'reminderDismissed',
+                'updatedAt'
+              ])
+            )
+          );
+
+        allow delete: if isVerified()
+          && isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && existing().userId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}

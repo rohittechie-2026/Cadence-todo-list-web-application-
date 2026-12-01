@@ -1,0 +1,8 @@
+{
+  "name": "Cadence",
+  "description": "Personal daily task, priority, reminder, and progress tracking ledger with secure Firebase sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
