@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { addDaysIsoDate, getTodayIsoDate } from '../lib/validation';
+import { computeProgressStats } from '../lib/taskSelectors';
+import { getTodayIsoDate } from '../lib/validation';
 import type { TaskItem } from '../types/task';
 
 interface ProgressAnalyticsProps {
@@ -13,48 +14,10 @@ export function ProgressAnalytics({ tasks, loading }: ProgressAnalyticsProps) {
 
   const todayIso = getTodayIsoDate();
   const nowMs = Date.now();
+  const stats = computeProgressStats(tasks, todayIso, nowMs);
+  const pendingTasks = tasks.filter((t) => t.status === 'pending');
 
-  const activeTasks = tasks.filter((t) => t.status !== 'archived');
-  const pendingTasks = activeTasks.filter((t) => t.status === 'pending');
-  const completedTasks = tasks.filter((t) => t.status === 'completed' || t.status === 'archived');
-
-  const highPending = pendingTasks.filter((t) => t.priority === 'high').length;
-  const overdueTasks = pendingTasks.filter((t) => t.dueDate && t.dueDate < todayIso).length;
-  const dueTodayTasks = pendingTasks.filter((t) => t.dueDate === todayIso).length;
-  const activeReminders = pendingTasks.filter(
-    (t) => t.reminderAt && t.reminderAt.toMillis() >= nowMs && !t.reminderDismissed
-  ).length;
-
-  const completedToday = completedTasks.filter((t) => {
-    if (!t.completedAt) return false;
-    const d = t.completedAt.toDate();
-    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
-      d.getDate()
-    ).padStart(2, '0')}`;
-    return iso === todayIso;
-  }).length;
-
-  const totalCount = tasks.length;
-  const completionRate = totalCount > 0 ? Math.round((completedTasks.length / totalCount) * 100) : 0;
-
-  // Build real 7-day completion history
-  const days = Array.from({ length: 7 }, (_, idx) => {
-    const iso = addDaysIsoDate(todayIso, idx - 6);
-    const [y, m, d] = iso.split('-').map(Number);
-    const dateObj = new Date(y, m - 1, d);
-    const label = dateObj.toLocaleDateString(undefined, { weekday: 'short' });
-    const count = completedTasks.filter((t) => {
-      if (!t.completedAt) return false;
-      const cd = t.completedAt.toDate();
-      const cIso = `${cd.getFullYear()}-${String(cd.getMonth() + 1).padStart(2, '0')}-${String(
-        cd.getDate()
-      ).padStart(2, '0')}`;
-      return cIso === iso;
-    }).length;
-    return { iso, label, count };
-  });
-
-  const maxDayCount = Math.max(1, ...days.map((d) => d.count));
+  const maxDayCount = Math.max(1, ...stats.sevenDayTrend.map((d) => d.count));
 
   if (loading) {
     return (
@@ -81,10 +44,10 @@ export function ProgressAnalytics({ tasks, loading }: ProgressAnalyticsProps) {
           </p>
           <div className="flex items-baseline justify-between gap-2">
             <span className="font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-              {pendingTasks.length}
+              {stats.pendingCount}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {highPending} high priority
+              {stats.highPendingCount} high priority
             </span>
           </div>
         </div>
@@ -95,10 +58,10 @@ export function ProgressAnalytics({ tasks, loading }: ProgressAnalyticsProps) {
           </p>
           <div className="flex items-baseline justify-between gap-2">
             <span className="font-mono text-2xl font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-              {completedToday}
+              {stats.completedTodayCount}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {completedTasks.length} total done
+              {stats.completedCount} total done
             </span>
           </div>
         </div>
@@ -110,15 +73,15 @@ export function ProgressAnalytics({ tasks, loading }: ProgressAnalyticsProps) {
           <div className="flex items-baseline justify-between gap-2">
             <span
               className={`font-mono text-2xl font-semibold tabular-nums ${
-                overdueTasks > 0
+                stats.overdueCount > 0
                   ? 'text-red-600 dark:text-red-400'
                   : 'text-slate-900 dark:text-slate-100'
               }`}
             >
-              {dueTodayTasks + overdueTasks}
+              {stats.dueTodayCount + stats.overdueCount}
             </span>
             <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {overdueTasks} overdue · {activeReminders} alerts
+              {stats.overdueCount} overdue · {stats.activeRemindersCount} alerts
             </span>
           </div>
         </div>
@@ -143,16 +106,16 @@ export function ProgressAnalytics({ tasks, loading }: ProgressAnalyticsProps) {
           </div>
           <div className="flex items-baseline justify-between gap-2 mb-2">
             <span className="font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-              {completionRate}%
+              {stats.completionRate}%
             </span>
             <span className="font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400">
-              {completedTasks.length}/{totalCount}
+              {stats.completedCount}/{stats.totalCount}
             </span>
           </div>
           <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
             <div
               className="h-full bg-blue-600 dark:bg-blue-500 transition-all duration-300"
-              style={{ width: `${completionRate}%` }}
+              style={{ width: `${stats.completionRate}%` }}
             />
           </div>
         </div>
@@ -170,7 +133,7 @@ export function ProgressAnalytics({ tasks, loading }: ProgressAnalyticsProps) {
               </span>
             </div>
             <div className="grid grid-cols-7 gap-3 items-end h-28 pt-2">
-              {days.map((day) => {
+              {stats.sevenDayTrend.map((day) => {
                 const heightPct = day.count === 0 ? 6 : Math.round((day.count / maxDayCount) * 100);
                 const isToday = day.iso === todayIso;
                 return (

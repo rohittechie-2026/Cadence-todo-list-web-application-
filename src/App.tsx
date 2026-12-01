@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   Bell,
+  BellOff,
   CheckCircle2,
   Download,
   ListTodo,
@@ -9,6 +10,7 @@ import {
   Plus,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -18,8 +20,23 @@ import { ReminderAlertBanner } from './components/ReminderAlertBanner';
 import { Sidebar } from './components/Sidebar';
 import { TaskModal } from './components/TaskModal';
 import { TaskRow } from './components/TaskRow';
-import { auth } from './lib/firebase';
-import { CATEGORIES, getTodayIsoDate, sanitizeDisplayName } from './lib/validation';
+import { auth, firebaseConfigStatus } from './lib/firebase';
+import {
+  deliverReminderNotification,
+  getAlertedReminderKeys,
+  getDueReminders,
+  getNextReminderDelayMs,
+  playSoftReminderChime,
+  registerReminderServiceWorker,
+  saveAlertedReminderKeys,
+  syncRemindersWithServiceWorker,
+} from './lib/reminderEngine';
+import {
+  buildTasksCsv,
+  computeWorkspaceCounts,
+  filterAndSortTasks,
+} from './lib/taskSelectors';
+import { getTodayIsoDate, sanitizeDisplayName } from './lib/validation';
 import {
   clearCompletedTasks,
   createTask,
@@ -42,37 +59,23 @@ import type {
   UserProfile,
 } from './types/task';
 
-const PRIORITY_WEIGHT: Record<Priority, number> = {
-  high: 0,
-  medium: 1,
-  low: 2,
-};
-
-function playSoftReminderChime(): void {
+function formatReadableError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
-
-    [523.25, 659.25].forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
-      gain.gain.setValueAtTime(0.001, now + idx * 0.14);
-      gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.14 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.14 + 0.35);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + idx * 0.14);
-      osc.stop(now + idx * 0.14 + 0.36);
-    });
+    const parsed = JSON.parse(raw) as { error?: string; operationType?: string };
+    if (parsed?.error) {
+      if (parsed.error.toLowerCase().includes('quota exceeded')) {
+        return 'Daily database quota reached. Your quota resets tomorrow.';
+      }
+      if (parsed.error.toLowerCase().includes('permission')) {
+        return `Permission denied during ${parsed.operationType ?? 'database'} operation. Please verify you are signed in with a verified email.`;
+      }
+      return parsed.error;
+    }
   } catch {
-    // Audio playback blocked by browser autoplay policy; ignore gracefully
+    // Plain error message
   }
+  return raw || 'An unexpected error occurred.';
 }
 
 function WorkspaceApp() {
@@ -81,7 +84,11 @@ function WorkspaceApp() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [tasksLoading, setTasksLoading] = useState(true);
-  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(() =>
+    firebaseConfigStatus.valid
+      ? null
+      : `Firebase configuration error: ${firebaseConfigStatus.issues.join(', ')}`
+  );
 
   const [isDark, setIsDark] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
@@ -107,7 +114,21 @@ function WorkspaceApp() {
     typeof Notification !== 'undefined' ? Notification.permission : 'denied'
   );
 
-  const alertedTaskIdsRef = useRef<Set<string>>(new Set());
+  const alertedTaskIdsRef = useRef<Set<string>>(getAlertedReminderKeys());
+
+  const runSafeAction = useCallback(async (action: () => Promise<void>) => {
+    try {
+      setWorkspaceError(null);
+      await action();
+    } catch (err) {
+      setWorkspaceError(formatReadableError(err));
+    }
+  }, []);
+
+  // Register Service Worker once for reliable background/tab notifications
+  useEffect(() => {
+    void registerReminderServiceWorker();
+  }, []);
 
   // Sync Tailwind dark class on <html>
   useEffect(() => {
@@ -171,13 +192,13 @@ function WorkspaceApp() {
           },
           (err) => {
             setTasksLoading(false);
-            setWorkspaceError(err.message);
+            setWorkspaceError(formatReadableError(err));
           }
         );
       } catch (err) {
         if (cancelled) return;
         setTasksLoading(false);
-        setWorkspaceError(err instanceof Error ? err.message : 'Unable to load workspace.');
+        setWorkspaceError(formatReadableError(err));
       }
     });
 
@@ -188,23 +209,42 @@ function WorkspaceApp() {
     };
   }, []);
 
-  // 15-second ticker for real-time reminder alerts
+  // Sync upcoming reminders with Service Worker + schedule precision wakeup + 15s watchdog + tab visibility wakeup
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 15_000);
-    return () => window.clearInterval(id);
-  }, []);
+    void syncRemindersWithServiceWorker(tasks);
 
-  const dueReminders = useMemo(() => {
-    return tasks.filter(
-      (t) =>
-        t.status === 'pending' &&
-        t.reminderAt !== null &&
-        !t.reminderDismissed &&
-        t.reminderAt.toMillis() <= nowTick
-    );
-  }, [tasks, nowTick]);
+    const refreshNow = () => setNowTick(Date.now());
+    const intervalId = window.setInterval(refreshNow, 15_000);
 
-  // Trigger chime & optional browser notification when a new reminder becomes due
+    const nextDelay = getNextReminderDelayMs(tasks, Date.now());
+    const timeoutId =
+      nextDelay !== null ? window.setTimeout(refreshNow, nextDelay) : null;
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshNow();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', refreshNow);
+    window.addEventListener('online', refreshNow);
+
+    return () => {
+      window.clearInterval(intervalId);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', refreshNow);
+      window.removeEventListener('online', refreshNow);
+    };
+  }, [tasks]);
+
+  const dueReminders = useMemo(
+    () => getDueReminders(tasks, nowTick),
+    [tasks, nowTick]
+  );
+
+  // Trigger chime & Service Worker / browser notification when a new reminder becomes due
   useEffect(() => {
     if (dueReminders.length === 0) return;
     let hasNewAlert = false;
@@ -214,136 +254,47 @@ function WorkspaceApp() {
       if (!alertedTaskIdsRef.current.has(alertKey)) {
         alertedTaskIdsRef.current.add(alertKey);
         hasNewAlert = true;
-
-        if (
-          typeof Notification !== 'undefined' &&
-          Notification.permission === 'granted'
-        ) {
-          try {
-            new Notification(`Reminder: ${task.title}`, {
-              body: `${task.priority.toUpperCase()} priority · ${task.category}`,
-            });
-          } catch {
-            // Notification API may be restricted in iframe sandboxes
-          }
-        }
+        void deliverReminderNotification(task);
       }
     }
 
-    if (hasNewAlert && (profile?.soundAlertsEnabled ?? true)) {
-      playSoftReminderChime();
+    if (hasNewAlert) {
+      saveAlertedReminderKeys(alertedTaskIdsRef.current);
+      if (profile?.soundAlertsEnabled ?? true) {
+        playSoftReminderChime();
+      }
     }
   }, [dueReminders, profile?.soundAlertsEnabled]);
 
   const todayIso = getTodayIsoDate();
 
-  const counts = useMemo(() => {
-    const byCategory: Record<TaskCategory, number> = {
-      work: 0,
-      personal: 0,
-      health: 0,
-      finance: 0,
-      errands: 0,
-    };
+  const counts = useMemo(
+    () => computeWorkspaceCounts(tasks, todayIso),
+    [tasks, todayIso]
+  );
 
-    let today = 0;
-    let upcoming = 0;
-    let important = 0;
-    let all = 0;
-    let completed = 0;
-    let archived = 0;
-
-    for (const t of tasks) {
-      if (t.status === 'pending') {
-        all += 1;
-        if (CATEGORIES.includes(t.category)) {
-          byCategory[t.category] += 1;
-        }
-        if (t.isImportant) important += 1;
-        if (t.dueDate === todayIso || (t.dueDate && t.dueDate < todayIso)) {
-          today += 1;
-        }
-        if ((t.dueDate && t.dueDate > todayIso) || (t.reminderAt && !t.reminderDismissed)) {
-          upcoming += 1;
-        }
-      } else if (t.status === 'completed') {
-        completed += 1;
-      } else if (t.status === 'archived') {
-        archived += 1;
-      }
-    }
-
-    return { today, upcoming, important, all, completed, archived, byCategory };
-  }, [tasks, todayIso]);
-
-  const visibleTasks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-
-    const filtered = tasks.filter((t) => {
-      if (activeView === 'today') {
-        if (t.status !== 'pending') return false;
-        const isTodayOrOverdue = Boolean(t.dueDate) && t.dueDate <= todayIso;
-        const isUnscheduledImportant = !t.dueDate && t.isImportant;
-        if (!isTodayOrOverdue && !isUnscheduledImportant) return false;
-      } else if (activeView === 'upcoming') {
-        if (t.status !== 'pending') return false;
-        const hasFutureDue = Boolean(t.dueDate) && t.dueDate > todayIso;
-        const hasActiveReminder = Boolean(t.reminderAt) && !t.reminderDismissed;
-        if (!hasFutureDue && !hasActiveReminder) return false;
-      } else if (activeView === 'important') {
-        if (t.status !== 'pending' || !t.isImportant) return false;
-      } else if (activeView === 'all') {
-        if (t.status !== 'pending') return false;
-      } else if (activeView === 'completed') {
-        if (t.status !== 'completed') return false;
-      } else if (activeView === 'archived') {
-        if (t.status !== 'archived') return false;
-      }
-
-      if (selectedCategory !== 'all' && t.category !== selectedCategory) return false;
-      if (selectedPriority !== 'all' && t.priority !== selectedPriority) return false;
-
-      if (q) {
-        const hay = `${t.title} ${t.description} ${t.category}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-
-      return true;
-    });
-
-    return [...filtered].sort((a, b) => {
-      if (sortBy === 'priority') {
-        const diff = PRIORITY_WEIGHT[a.priority] - PRIORITY_WEIGHT[b.priority];
-        if (diff !== 0) return diff;
-        if (a.isImportant !== b.isImportant) return a.isImportant ? -1 : 1;
-        if (a.dueDate && b.dueDate && a.dueDate !== b.dueDate) {
-          return a.dueDate.localeCompare(b.dueDate);
-        }
-      } else if (sortBy === 'dueDate') {
-        if (a.dueDate && b.dueDate && a.dueDate !== b.dueDate) {
-          return a.dueDate.localeCompare(b.dueDate);
-        }
-        if (a.dueDate && !b.dueDate) return -1;
-        if (!a.dueDate && b.dueDate) return 1;
-      } else if (sortBy === 'reminder') {
-        const aRem = a.reminderAt ? a.reminderAt.toMillis() : Number.MAX_SAFE_INTEGER;
-        const bRem = b.reminderAt ? b.reminderAt.toMillis() : Number.MAX_SAFE_INTEGER;
-        if (aRem !== bRem) return aRem - bRem;
-      }
-
-      const aCreated = a.createdAt ? a.createdAt.toMillis() : 0;
-      const bCreated = b.createdAt ? b.createdAt.toMillis() : 0;
-      return bCreated - aCreated;
-    });
-  }, [tasks, activeView, selectedCategory, selectedPriority, searchQuery, sortBy, todayIso]);
+  const visibleTasks = useMemo(
+    () =>
+      filterAndSortTasks(tasks, {
+        activeView,
+        selectedCategory,
+        selectedPriority,
+        searchQuery,
+        sortBy,
+        todayIso,
+      }),
+    [tasks, activeView, selectedCategory, selectedPriority, searchQuery, sortBy, todayIso]
+  );
 
   const handleToggleTheme = () => {
     const nextDark = !isDark;
     setIsDark(nextDark);
     if (user && user.emailVerified) {
-      void updateUserPreferences(user.uid, {
-        themePreference: nextDark ? 'dark' : 'light',
-      });
+      void runSafeAction(() =>
+        updateUserPreferences(user.uid, {
+          themePreference: nextDark ? 'dark' : 'light',
+        })
+      );
     }
   };
 
@@ -351,7 +302,9 @@ function WorkspaceApp() {
     if (!user) return;
     const nextSound = !(profile?.soundAlertsEnabled ?? true);
     setProfile((prev) => (prev ? { ...prev, soundAlertsEnabled: nextSound } : prev));
-    void updateUserPreferences(user.uid, { soundAlertsEnabled: nextSound });
+    void runSafeAction(() =>
+      updateUserPreferences(user.uid, { soundAlertsEnabled: nextSound })
+    );
   };
 
   const handleRequestNotifications = async () => {
@@ -359,6 +312,9 @@ function WorkspaceApp() {
     try {
       const result = await Notification.requestPermission();
       setNotifPermission(result);
+      if (result === 'granted') {
+        void syncRemindersWithServiceWorker(tasks);
+      }
     } catch {
       // Ignore permission prompt errors inside embedded frames
     }
@@ -381,53 +337,34 @@ function WorkspaceApp() {
   const handleToggleComplete = async (task: TaskItem) => {
     if (!user || task.status === 'archived') return;
     const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
-    await toggleTaskStatus(user.uid, task, nextStatus);
+    await runSafeAction(() => toggleTaskStatus(user.uid, task, nextStatus));
   };
 
   const handleArchive = async (task: TaskItem) => {
     if (!user || task.status !== 'completed') return;
-    await toggleTaskStatus(user.uid, task, 'archived');
+    await runSafeAction(() => toggleTaskStatus(user.uid, task, 'archived'));
   };
 
   const handleSnoozeReminder = async (task: TaskItem, minutes: number) => {
     if (!user || task.status === 'archived') return;
     const nextDate = new Date(Date.now() + minutes * 60_000);
-    await updateTaskReminder(user.uid, task, nextDate, false);
+    await runSafeAction(() => updateTaskReminder(user.uid, task, nextDate, false));
   };
 
   const handleDismissReminder = async (task: TaskItem) => {
     if (!user || task.status === 'archived') return;
-    await updateTaskReminder(
-      user.uid,
-      task,
-      task.reminderAt ? task.reminderAt.toDate() : null,
-      true
+    await runSafeAction(() =>
+      updateTaskReminder(
+        user.uid,
+        task,
+        task.reminderAt ? task.reminderAt.toDate() : null,
+        true
+      )
     );
   };
 
   const handleExportCsv = () => {
-    const header = [
-      'Title',
-      'Status',
-      'Priority',
-      'Category',
-      'Important',
-      'Due Date',
-      'Reminder',
-      'Notes',
-    ];
-    const escapeCell = (val: string) => `"${val.replace(/"/g, '""')}"`;
-    const rows = tasks.map((t) => [
-      escapeCell(t.title),
-      escapeCell(t.status),
-      escapeCell(t.priority),
-      escapeCell(t.category),
-      t.isImportant ? 'Yes' : 'No',
-      escapeCell(t.dueDate),
-      escapeCell(t.reminderAt ? t.reminderAt.toDate().toISOString() : ''),
-      escapeCell(t.description),
-    ]);
-    const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const csv = buildTasksCsv(tasks);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -480,7 +417,7 @@ function WorkspaceApp() {
         onToggleTheme={handleToggleTheme}
         soundEnabled={profile?.soundAlertsEnabled ?? true}
         onToggleSound={handleToggleSound}
-        onSignOut={() => void signOut(auth)}
+        onSignOut={() => void runSafeAction(() => signOut(auth))}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -520,12 +457,21 @@ function WorkspaceApp() {
             {typeof Notification !== 'undefined' && notifPermission === 'default' && (
               <button
                 type="button"
-                onClick={handleRequestNotifications}
+                onClick={() => void handleRequestNotifications()}
                 className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Bell className="w-3.5 h-3.5" />
                 Enable Alerts
               </button>
+            )}
+            {typeof Notification !== 'undefined' && notifPermission === 'denied' && (
+              <span
+                title="Browser notifications are blocked in site settings; in-app alerts and audio chimes remain active."
+                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0"
+              >
+                <BellOff className="w-3.5 h-3.5" />
+                In-App Alerts Only
+              </span>
             )}
             <button
               type="button"
@@ -546,9 +492,17 @@ function WorkspaceApp() {
           {workspaceError && (
             <div
               role="alert"
-              className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300"
+              className="p-4 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-sm text-red-700 dark:text-red-300 flex items-start justify-between gap-3"
             >
-              {workspaceError}
+              <span>{workspaceError}</span>
+              <button
+                type="button"
+                onClick={() => setWorkspaceError(null)}
+                aria-label="Dismiss error message"
+                className="p-1 rounded-md text-red-500 hover:bg-red-100 dark:hover:bg-red-900/40 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           )}
 
@@ -655,7 +609,9 @@ function WorkspaceApp() {
                         type="button"
                         onClick={() => {
                           setConfirmClearCompleted(false);
-                          void clearCompletedTasks(user.uid, completedTasksList);
+                          void runSafeAction(() =>
+                            clearCompletedTasks(user.uid, completedTasksList)
+                          );
                         }}
                         className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md whitespace-nowrap"
                       >
@@ -744,14 +700,18 @@ function WorkspaceApp() {
                     key={task.id}
                     task={task}
                     onToggleComplete={(t) => void handleToggleComplete(t)}
-                    onToggleImportant={(t) => void toggleTaskImportant(user.uid, t)}
+                    onToggleImportant={(t) =>
+                      void runSafeAction(() => toggleTaskImportant(user.uid, t))
+                    }
                     onEdit={(t) => {
                       setEditingTask(t);
                       setModalPrefill(null);
                       setModalOpen(true);
                     }}
                     onArchive={(t) => void handleArchive(t)}
-                    onDelete={(t) => void deleteTask(user.uid, t.id)}
+                    onDelete={(t) =>
+                      void runSafeAction(() => deleteTask(user.uid, t.id))
+                    }
                   />
                 ))}
               </div>

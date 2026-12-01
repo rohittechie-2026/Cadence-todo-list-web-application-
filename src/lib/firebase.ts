@@ -3,6 +3,45 @@ import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+export interface FirebaseConfigVerification {
+  valid: boolean;
+  issues: string[];
+  projectId: string;
+  firestoreDatabaseId: string;
+}
+
+export function verifyFirebaseConfig(): FirebaseConfigVerification {
+  const issues: string[] = [];
+  const requiredFields: Array<keyof typeof firebaseConfig> = [
+    'projectId',
+    'appId',
+    'apiKey',
+    'authDomain',
+    'firestoreDatabaseId',
+  ];
+
+  for (const field of requiredFields) {
+    const val = firebaseConfig[field];
+    if (!val || typeof val !== 'string' || val.trim() === '') {
+      issues.push(`Missing Firebase config field: ${field}`);
+    } else if (val.includes('remixed-project-id') || val.includes('YOUR_')) {
+      issues.push(`Placeholder value detected in Firebase config field: ${field}`);
+    }
+  }
+
+  return {
+    valid: issues.length === 0,
+    issues,
+    projectId: firebaseConfig.projectId,
+    firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
+  };
+}
+
+export const firebaseConfigStatus = verifyFirebaseConfig();
+if (!firebaseConfigStatus.valid) {
+  console.error('Firebase configuration error:', firebaseConfigStatus.issues.join('; '));
+}
+
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
@@ -61,14 +100,20 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection(): Promise<void> {
+export async function testConnection(): Promise<boolean> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.error('Please check your Firebase configuration (client is offline).');
+      return false;
     }
+    // Permission denied on /test/connection confirms Firestore server is reachable and rules are enforced
+    return true;
   }
 }
 
-void testConnection();
+if (typeof window !== 'undefined') {
+  void testConnection();
+}
